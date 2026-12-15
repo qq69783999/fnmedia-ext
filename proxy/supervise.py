@@ -3,7 +3,8 @@
 
 流程：
   1. 校验 /var/run/trim_media.sock 的监听者 exe 必须是 trim-media
-  2. 在私有暂存目录启动 uvicorn 监听 app:app（仅监听暂存 socket）
+  2. 在私有暂存目录启动 uvicorn 监听 app:app（仅监听暂存 socket），其
+     FNMEDIA_UPSTREAM_SOCK 指向官方 socket（接管时换名到 trim_media_upstream.sock）
   3. 校验暂存 socket 存活后，renameat2(NOREPLACE) 把官方 socket 改名
      为 trim_media_upstream.sock，再把我们的 socket 换名成 trim_media.sock
   4. 健康检查通过后常驻；任何退出/异常都把官方 socket 原子换回
@@ -118,11 +119,14 @@ def main():
         except OSError:
             UPSTREAM.unlink()
 
-    staged = STATE / "listen.sock"
-    staged.unlink(missing_ok=True)
     env = os.environ.copy()
+    env["FNMEDIA_OFFICIAL_SOCK"] = str(UPSTREAM)
+    # uvicorn 上游直接指向官方后端（接管后位于 trim_media_upstream.sock）
     env["FNMEDIA_UPSTREAM_SOCK"] = str(UPSTREAM)
     env["PYTHONUNBUFFERED"] = "1"
+
+    staged = STATE / "listen.sock"
+    staged.unlink(missing_ok=True)
     child = subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app:app", "--app-dir", str(PROXY),
          "--uds", str(staged), "--no-access-log"],
@@ -130,8 +134,14 @@ def main():
 
     moved = False
     try:
-        # 等暂存 socket 就绪
-        for _ in range(80):
+        # 等暂存 socket 就绪。默认仍 45s（不改变现有启动行为）；大目录/高 IO 环境
+        # 可用 FNMEDIA_STAGE_WAIT 延长，避免即将就绪时误杀 uvicorn。
+        try:
+            _stage_wait = max(1.0, min(600.0, float(
+                os.environ.get("FNMEDIA_STAGE_WAIT", "45"))))
+        except (TypeError, ValueError):
+            _stage_wait = 45.0
+        for _ in range(max(1, int(_stage_wait / 0.2))):
             if child.poll() is not None:
                 log("uvicorn 提前退出")
                 return 1

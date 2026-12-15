@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -23,12 +24,17 @@ from typing import Any
 
 import httpx
 
+_log = logging.getLogger(__name__)
+
 STATE = Path(__file__).resolve().parent.parent / "state" / "charts.json"
 REFRESH_TIMEOUT = 60.0
 
 # 60s API：主用社区实例，官方公共实例兜底（数据中心 IP 常被 Cloudflare 拦）。
 SIXTY_BASES = ("https://60s.crystelf.top", "https://60s.viki.moe")
 DOUBAN_SUBJECTS = "https://movie.douban.com/j/search_subjects"
+# 豆瓣分类排行榜（按类型 type_id 分页，稳定可用；search_subjects 对部分
+# tv tag 已返回空，动漫改用此接口取数）
+DOUBAN_CHART_LIST = "https://movie.douban.com/j/chart/top_list"
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
 # chart key -> (媒体库展示名, fnos MediaDB category)
@@ -51,26 +57,23 @@ _CHART_RECIPES: dict[str, list[dict]] = {
         {"kind": "tag", "type": "movie", "tag": "华语", "pages": 2},
         {"kind": "tag", "type": "movie", "tag": "欧美", "pages": 2},
     ],
+    # 注：豆瓣 search_subjects 对其官方 tag 列表里的多数 tv tag（国产剧/美剧/
+    # 日剧/纪录片/真人秀/脱口秀/日本动画）已返回空列表，只保留实测可用的 tag。
     "tv": [
         {"kind": "weekly", "path": "tv_chinese"},
         {"kind": "weekly", "path": "tv_global"},
-        {"kind": "tag", "type": "tv", "tag": "热门", "pages": 4},
-        {"kind": "tag", "type": "tv", "tag": "美剧", "pages": 3},
-        {"kind": "tag", "type": "tv", "tag": "国产剧", "pages": 3},
-        {"kind": "tag", "type": "tv", "tag": "韩剧", "pages": 2},
-        {"kind": "tag", "type": "tv", "tag": "日剧", "pages": 2},
+        {"kind": "tag", "type": "tv", "tag": "热门", "pages": 6},
+        {"kind": "tag", "type": "tv", "tag": "韩剧", "pages": 4},
     ],
+    # 动漫：豆瓣 search_subjects 的 tv "日本动画/动画" tag 现返回空列表，
+    # 改用分类榜 top_list（type=25 动画，含 TV 动画与动画电影，混合口味）。
     "anime": [
-        {"kind": "tag", "type": "tv", "tag": "日本动画", "pages": 5},
-        {"kind": "tag", "type": "tv", "tag": "动画", "pages": 4},
-        {"kind": "tag", "type": "movie", "tag": "动画", "pages": 3},
+        {"kind": "chart", "type": 25, "pages": 5},
     ],
     "variety": [
         {"kind": "weekly", "path": "show_chinese"},
         {"kind": "weekly", "path": "show_global"},
-        {"kind": "tag", "type": "tv", "tag": "综艺", "pages": 6},
-        {"kind": "tag", "type": "tv", "tag": "真人秀", "pages": 3},
-        {"kind": "tag", "type": "tv", "tag": "脱口秀", "pages": 2},
+        {"kind": "tag", "type": "tv", "tag": "综艺", "pages": 8},
     ],
 }
 
@@ -176,6 +179,44 @@ async def _fetch_tag(client: httpx.AsyncClient, typ: str, tag: str,
     return out
 
 
+async def _fetch_chart_list(client: httpx.AsyncClient, type_id: int,
+                            pages: int = 4) -> list[dict]:
+    """豆瓣分类排行榜 top_list，按 start/limit 分页（每页 20 条）。
+
+    输出字段与 _fetch_tag 对齐（id/title/cover/rating/card_subtitle/tag），
+    供 _normalize_tag 统一归一化。某页失败/为空即停，已取到的页照常保留。
+    """
+    out: list[dict] = []
+    for pg in range(max(1, int(pages))):
+        params = {"type": int(type_id), "interval_id": "100:90", "action": "",
+                  "start": pg * TAG_PAGE_SIZE, "limit": TAG_PAGE_SIZE}
+        try:
+            r = await client.get(
+                DOUBAN_CHART_LIST, params=params,
+                headers={"User-Agent": _UA,
+                         "Referer": "https://movie.douban.com/chart",
+                         "Accept": "application/json"}, timeout=10)
+            r.raise_for_status()
+            rows = r.json()
+        except Exception:
+            break
+        if not isinstance(rows, list) or not rows:
+            break
+        for s in rows:
+            cover = s.get("cover_url") or ""
+            if not s.get("id") or not s.get("title") or not cover:
+                continue
+            out.append({
+                "id": str(s.get("id")),
+                "title": s.get("title"),
+                "rating": _to_float(s.get("score")),
+                "cover": cover,
+                "card_subtitle": (s.get("release_date") or "").strip(),
+                "tag": f"chart{type_id}",
+            })
+    return out
+
+
 def _normalize_tag(raw: dict, cat: str) -> dict | None:
     did = str(raw.get("id") or "")
     title = (raw.get("title") or "").strip()
@@ -193,7 +234,9 @@ def _normalize_tag(raw: dict, cat: str) -> dict | None:
         "tags": [raw["tag"]] if raw.get("tag") else [],
         "url": f"https://movie.douban.com/subject/{did}/",
         "is_tv": cat != "movie",
-        "origin": "douban-tag",
+        "origin": ("douban-chart"
+                   if str(raw.get("tag") or "").startswith("chart")
+                   else "douban-tag"),
     }
 
 
@@ -252,6 +295,10 @@ async def collect_charts() -> dict[str, Any]:
                 if rc["kind"] == "weekly":
                     t = asyncio.ensure_future(
                         run_weekly(_fetch_weekly(client, rc["path"])))
+                elif rc["kind"] == "chart":
+                    t = asyncio.ensure_future(
+                        run_tag(_fetch_chart_list(client, rc["type"],
+                                                 pages=int(rc.get("pages", 4)))))
                 else:
                     t = asyncio.ensure_future(
                         run_tag(_fetch_tag(client, rc["type"], rc["tag"],
@@ -265,8 +312,12 @@ async def collect_charts() -> dict[str, Any]:
         for t, (cat, rc) in recipe_meta.items():
             if t.cancelled() or isinstance(t.exception(), Exception):
                 continue
-            provider_ok += 1
             rows = t.result()
+            # 空结果不计入“数据源 ok”：接口 200 但返回 0 条同样是失效源，
+            # 计入会掩盖某分类榜单已断供的事实。
+            if not rows:
+                continue
+            provider_ok += 1
             for raw in rows:
                 item = (_normalize_weekly(raw, cat) if rc["kind"] == "weekly"
                         else _normalize_tag(raw, cat))
@@ -296,6 +347,29 @@ async def collect_charts() -> dict[str, Any]:
         "provider_total": provider_total,
         "charts": charts,
     }
+
+
+def _guard_refresh_charts(new_charts: dict, old_charts: dict):
+    """防止一次异常空响应/缩水响应覆盖旧榜单。
+
+    老库 ≥20 条时，新结果不足一半且少于 10 条视为异常；小库则只在被清零时
+    保留。返回 (可用 charts, 被保留的[(cat, 旧数, 新数)])。纯展示层，不触碰播放。
+    """
+    out: dict[str, list[dict]] = {}
+    preserved: list[tuple[str, int, int]] = []
+    for cat, _, _ in CHART_CATEGORIES:
+        new_rows = list(new_charts.get(cat) or [])
+        old_rows = list(old_charts.get(cat) or [])
+        if len(old_rows) >= 20:
+            shrink = len(new_rows) < max(10, len(old_rows) // 2)
+        else:
+            shrink = bool(old_rows) and not new_rows
+        if shrink:
+            out[cat] = old_rows
+            preserved.append((cat, len(old_rows), len(new_rows)))
+        else:
+            out[cat] = new_rows
+    return out, preserved
 
 
 class ChartCache:
@@ -336,6 +410,19 @@ class ChartCache:
     def items(self, cat: str) -> list[dict]:
         with self._lock:
             return list(self._charts.get(cat, ()))
+
+    def reset(self) -> None:
+        """清空榜单缓存（管理页一键清缓存）：内存置空并删除落盘文件，
+        下次访问由后台任务重新抓取。"""
+        with self._lock:
+            self._charts = {c: [] for c, _, _ in CHART_CATEGORIES}
+            self._index = {}
+            self._meta = {"updated_at": 0, "provider_ok": 0,
+                          "provider_total": 0, "last_error": "已手动清空"}
+            try:
+                STATE.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def get_guid(self, guid: str) -> dict | None:
         with self._lock:
@@ -385,7 +472,18 @@ class ChartCache:
             total = sum(len(v) for v in charts.values())
             if data.get("provider_ok", 0) == 0 or total == 0:
                 raise RuntimeError("榜单全部获取失败/为空，保留旧缓存")
-            data["last_error"] = ""
+            # 某分类异常腰斩/清零时保留该分类旧数据；全部异常则整个刷新失败。
+            charts, preserved = _guard_refresh_charts(charts, self._charts)
+            if preserved and len(preserved) == len(CHART_CATEGORIES):
+                raise RuntimeError("本次榜单全部分类异常缩水，保留旧缓存")
+            data["charts"] = charts
+            data["last_error"] = (
+                "部分榜单异常缩水，已保留旧数据：" + ", ".join(
+                    f"{cat}（新 {new} 条 / 旧 {old} 条）" for cat, old, new in preserved)
+                if preserved else "")
+            for cat, old, new in preserved:
+                _log.warning("chart shrink rejected cat=%s new=%d old=%d",
+                             cat, new, old)
             with self._lock:
                 self._persist(data)
                 self._apply(data)

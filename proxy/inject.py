@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import base64 as _b64
+import urllib.parse
 
 import providers
+import skip_marks as _skip_marks
+import t4
 from store import (make_guid, media_guid, video_guid,
                    season_guid, episode_guid, ep_media_guid, ep_video_guid)
+
+
+# 海报统一走 /v 前缀：飞牛前置网关只把 /v/* 转给本插件，裸 /online/* 会被
+# 影视 Web 自己的 nginx 接管并返回 404（实测公网入口 404/4775B HTML），
+# 卡片于是退化成「在线影视 fnmedia-ext」占位图。管理页早已改用同一前缀。
+_IMG_BASE = "/v/api/v1/sys/img/online/"
 
 
 def _poster(url: str) -> str:
@@ -14,8 +23,47 @@ def _poster(url: str) -> str:
         return ""
     if url.startswith("http"):
         tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-        return f"/online/{tok}.jpg"
+        return f"{_IMG_BASE}{tok}.jpg"
     return url
+
+
+def _backdrop(url: str) -> str:
+    """播放历史/继续观看用的横幅图：复用普通海报 token，仅追加裁切查询参数。
+
+    在线资源只有竖幅封面，飞牛历史按横幅 backdrop 排版，直接用竖图会显示成
+    竖幅。这里保持与 _poster 完全相同的 base64 图片路径（客户端可正常加载），
+    只在末尾加 ?crop=16x9，由海报代理中心裁成 16:9；竖幅 poster 仍走 _poster。
+    """
+    path = _poster(url)
+    if not path or not path.startswith(_IMG_BASE):
+        return path
+    return f"{path}?crop=16x9"
+
+
+def _poster_badged(url: str, pan_label: str = "",
+                   health_grade: int | None = None,
+                   speed_grade: int | None = None) -> str:
+    """带角标的海报：token 编码 JSON{u:图床, p:网盘名, h:健康等级, s:本片速度档}。
+
+    无任何角标时退化为普通 _poster（保持与旧缓存/旧链接兼容）。"""
+    if not url:
+        return ""
+    if not url.startswith("http"):
+        return url
+    if not pan_label and health_grade is None and speed_grade is None:
+        return _poster(url)
+    import json as _json
+    payload = {"u": url}
+    if pan_label:
+        payload["p"] = pan_label
+    if health_grade is not None:
+        payload["h"] = int(health_grade)
+    if speed_grade is not None:
+        payload["s"] = int(speed_grade)
+    tok = _b64.urlsafe_b64encode(
+        _json.dumps(payload, ensure_ascii=False).encode()
+    ).decode().rstrip("=")
+    return f"{_IMG_BASE}{tok}.jpg"
 
 
 # 单集作为 Movie 点开即播；多集作为 TV，配合 season/list、episode/list
@@ -23,8 +71,20 @@ def _poster(url: str) -> str:
 _TV_TYPE_WORDS = ("电视剧", "连续剧", "日剧", "韩剧", "美剧", "英剧", "泰剧",
                   "国剧", "日本剧", "韩国剧", "欧美剧", "海外剧", "港台剧", "港台",
                   "动漫", "番剧", "动画剧", "综艺")
+# 动漫类 type_name 关键词：命中且仅单集时按电影处理（动画电影/剧场版/番外）。
+_ANIME_TYPE_WORDS = ("动漫", "番剧", "动画")
+# 源站常把“纪录片”写成“记录片”（第 7 步目录/类型均有），港台写法还有
+# 紀錄片/記錄片；只要命中就按单部电影处理，绝不能因为某条线路有 2 集而误判 TV。
+_DOC_TYPE_WORDS = ("纪录片", "记录片", "紀錄片", "記錄片")
 _MOVIE_TYPE_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片", "科幻片",
-                     "恐怖片", "纪录片")
+                     "恐怖片") + _DOC_TYPE_WORDS
+
+
+def media_type_name(primary: str, fallback: str = "") -> str:
+    for value in (primary, fallback):
+        if any(word in (value or "") for word in _MOVIE_TYPE_WORDS + _TV_TYPE_WORDS):
+            return value
+    return primary or fallback or ""
 
 
 def is_tv(b: dict) -> bool:
@@ -33,10 +93,15 @@ def is_tv(b: dict) -> bool:
     # 苹果 CMS 一部电影在每条线路里也是 1 个“正片”条目，不能因此误判成 TV。
     if any(w in typ for w in _MOVIE_TYPE_WORDS):
         return False
-    # 动漫/综艺：多集才算连载剧集；单集番外/剧场版按电影处理。
+    # 动漫/综艺：多集才算连载剧集；单集番外/剧场版/动画电影按电影处理，
+    # 否则单集动画电影会被当成 TV 的 Episode，播放历史里只能按竖幅展示。
     if "综艺" in typ and _ep_count(b) <= 1:
         return False
+    if any(w in typ for w in _ANIME_TYPE_WORDS) and _ep_count(b) <= 1:
+        return False
     if any(w in typ for w in _TV_TYPE_WORDS):
+        if b.get("locator", {}).get("kind") == "t4" and not b.get("lines"):
+            return True
         return _ep_count(b) > 0
     return _ep_count(b) > 1
 
@@ -50,7 +115,7 @@ _ANIME_WORDS = ("动漫", "番剧", "动画剧", "动画", "日本动漫", "日�
                 "国产动漫", "欧美动漫", "动漫片")
 _VARIETY_WORDS = ("综艺", "真人秀")
 _MOVIE_CAT_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片",
-                    "科幻片", "恐怖片", "纪录片", "动画电影")
+                    "科幻片", "恐怖片", "动画电影") + _DOC_TYPE_WORDS
 
 
 def hot_category(b: dict) -> str:
@@ -83,6 +148,7 @@ def brief_of(t: providers.OnlineTitle) -> dict:
         "director": t.director,
         "area": t.area,
         "lines": {name: [e.__dict__ for e in eps] for name, eps in t.sources.items()},
+        "locator": t.locator,
     }
 
 
@@ -91,10 +157,189 @@ def _f(b: dict, k, d=""):
 
 
 def _ep_count(b: dict) -> int:
-    return sum(len(e) for e in b.get("lines", {}).values())
+    if b.get("locator", {}).get("kind") == "t4":
+        import store as _st
+        if _st.store.get_title_by_guid(b["guid"]) is b:
+            return _st.store.episode_count(b["guid"])
+        keys = set()
+        for line, eps in b.get("lines", {}).items():
+            keys.update(key for key, ep in t4.playlist_entries(eps, line))
+        return len(keys)
+    # 同一部片的多条线路是平行资源（每线各含相同正片/集序列），不能把各线
+    # 集数相加：否则单集电影有 N 条线路会被错算成 N 集、误判成连载剧。取单条
+    # 线路的最大集数作为该片真实集数。
+    lines = b.get("lines", {}) or {}
+    return max((len(e) for e in lines.values()), default=0)
+
+
+def _season_count(b: dict) -> int:
+    if b.get("locator", {}).get("kind") == "t4":
+        import store as _st
+        return len(_st.store.seasons(b["guid"])) or 1
+    return 1
 
 
 ONLINE_TAG = "【在线】"
+
+# app 层注入的角标提供者：brief -> (网盘名, 健康等级或None)。
+# 避免 inject 反向依赖 app（循环导入）；未注入时不显示角标。
+_badge_provider = None
+
+
+def set_badge_provider(fn) -> None:
+    global _badge_provider
+    _badge_provider = fn
+
+
+# app 层注入的死图床判定：host -> bool。卡片生成时就要避开已知失效的图床，
+# 否则浏览器会对着一个必然 8s 超时的 URL 干等，海报墙整片空白。
+_host_dead_provider = None
+
+
+def set_host_dead_provider(fn) -> None:
+    global _host_dead_provider
+    _host_dead_provider = fn
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).netloc.lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _lib_poster(b: dict) -> str:
+    """热门四库/海量四库条目优先取豆瓣缓存封面。
+
+    这两个库都是正式发行内容，豆瓣/TMDB 有收录；而源站图床平均 80KB、
+    p50 1.5s、尾部 8s，还有整片死掉的图床。豆瓣图床走同一代理实测
+    p50 0.22s、单张约 4KB，海报墙首屏直接受益。范围外（网剧/短剧/T4/
+    网盘等）一律不查豆瓣，保持源站原图。
+    """
+    try:
+        import tmdb
+        if not tmdb.lib_allowed(b):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        import douban
+        hit = douban.lookup(b)
+        if hit and hit.get("poster"):
+            return str(hit["poster"])
+        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真封面
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def title_poster_path(title: str, year: str = "") -> str:
+    """本地渲染的片名海报路径（/v/api/ext/poster/title），作为无封面卡片的兜底。
+
+    很多 TVBox / 心魔 / 订阅源条目的 vod_pic 为空或指向已失效图床，海报墙
+    会出现整块空卡。片名海报由插件本地渲染（Pillow），不依赖外网图床，
+    保证「每张卡都有封面」；只影响展示，不涉及播放链路。"""
+    t = (title or "").strip()
+    if not t:
+        return ""
+    y = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]
+    # v=2：兜底海报版式改过（去掉写死的站名/校正年份），带版本号换 URL，
+    # 否则浏览器会把旧图按 7 天强缓存继续显示。
+    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": t, "y": y, "v": "2"})
+
+
+def _cover(b: dict, url: str) -> str:
+    """封面兜底：TMDB 图床在本网络基本不可达，改用豆瓣海报或片名海报。
+
+    独播库一半条目的 vod_pic 指向 image.tmdb.org，回源失败会退成通用占位；
+    这里把这类封面换成本地渲染的片名海报（/v/api/ext/poster/title），
+    保证海报墙每张都有内容。非 TMDB 封面原样返回。
+    """
+    if not url or "image.tmdb.org" not in url:
+        return url
+    title = (_f(b, "title") or b.get("title") or "").strip()
+    if not title:
+        return url
+    try:
+        import douban
+        hit = douban.lookup(b)
+        if hit and hit.get("poster"):
+            return hit["poster"]
+        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真海报
+    except Exception:  # noqa: BLE001
+        pass
+    return title_poster_path(title, _f(b, "year") or b.get("year") or "")
+
+
+def preferred_cover(b: dict) -> str:
+    """卡片应使用的封面 URL：四库命中豆瓣缓存就用豆瓣图，否则用 brief 原图。
+
+    只决定图源，不处理死图床降级与角标——那两件事由调用方各自决定，避免
+    列表卡（_brief_poster_badged）和搜索卡（_poster_for_brief）走岔。"""
+    cover = _f(b, "poster") or b.get("cover") or ""
+    cover = _cover(b, cover)
+    return _lib_poster(b) or cover
+
+
+def _poster_for_brief(b: dict) -> str:
+    """海报路径：只保留网盘资源 ☁ 角标。
+
+    不再烧录源健康/测速圆点（逐张 Pillow 合成重编码会拖慢海报墙），速度由
+    播放时自动竞速/线路预测体现。"""
+    cover = preferred_cover(b)
+    if cover.startswith("http") and _host_dead_provider is not None:
+        try:
+            dead = bool(_host_dead_provider(_host_of(cover)))
+        except Exception:  # noqa: BLE001
+            dead = False
+        if dead:
+            # 已知死图床：直接给本地片名海报，别把死 URL 发给浏览器。
+            return (title_poster_path(_f(b, "title") or b.get("title"),
+                                      _f(b, "year") or b.get("year") or "")
+                    or _poster(cover))
+    if not cover.startswith("http"):
+        # 无封面（TVBox/心魔源常见）：先用豆瓣缓存命中真海报，未命中则后台补抓，
+        # 本次回退本地渲染的片名海报——既不留空卡，下次加载又能换成真海报。
+        if not cover:
+            try:
+                import douban
+                hit = douban.lookup(b)
+                if hit and hit.get("poster"):
+                    return _poster(hit["poster"])
+                douban.prefetch(b)
+            except Exception:  # noqa: BLE001
+                pass
+        return (title_poster_path(_f(b, "title") or b.get("title"),
+                                  _f(b, "year") or b.get("year") or "")
+                or _poster(cover))
+    pan = _f(b, "_pan")
+    if not pan and _badge_provider is not None:
+        try:
+            flags = _badge_provider(b)
+            pan = flags[0] if flags else ""
+        except Exception:  # noqa: BLE001
+            pan = ""
+    if pan:
+        return _poster_badged(cover, pan, None, None)
+    return _poster(cover)
+
+
+def poster_for_chart_item(item: dict) -> str:
+    """热门四库榜单卡海报：同样走四库优先豆瓣封面 + 死图床降级。
+
+    榜单条目本身只带 cat/cover，没有 brief 的库身份字段；这里合成一个最小
+    brief（chart 身份）复用到统一策略，避免榜单卡绕过图源规则。"""
+    b = {
+        "guid": item.get("guid") or "",
+        "title": item.get("title") or "",
+        "year": item.get("year") or "",
+        "poster": item.get("cover") or "",
+        "chart": {"cat": item.get("cat") or "tv"},
+    }
+    try:
+        return _poster_for_brief(b)
+    except Exception:  # noqa: BLE001
+        return _poster(b["poster"])
 
 
 def search_item(b: dict) -> dict:
@@ -121,7 +366,7 @@ def search_item(b: dict) -> dict:
         "title": ONLINE_TAG + title + (f" ·{remarks}" if remarks else ""),
         "type": typ,
         "genres": [],
-        "poster": _poster(_f(b, "poster")),
+        "poster": _poster_for_brief(b),
         "poster_width": 0,
         "poster_height": 0,
         "is_favorite": 0,
@@ -133,14 +378,15 @@ def search_item(b: dict) -> dict:
         "season_number": 0,
         "episode_number": 0,
         "air_date": year,
-        "number_of_seasons": 1 if typ == "TV" else 0,
+        "number_of_seasons": _season_count(b) if typ == "TV" else 0,
         "number_of_episodes": nep,
         "local_number_of_seasons": 0,
         "local_number_of_episodes": 0,
         "status": "在线",
         "overview": _f(b, "overview")[:500],
         "ancestor_guid": "",
-        "ancestor_name": f"🌐在线·{year}·{area}" if area else "🌐在线资源",
+        "ancestor_name": b.get("locator", {}).get("source_name") or
+        (f"🌐在线·{year}·{area}" if area else "🌐在线资源"),
         "ancestor_category": typ,
         "ts": 0,
         "duration": 0,
@@ -150,15 +396,52 @@ def search_item(b: dict) -> dict:
 
 
 def detail_item(b: dict) -> dict:
+    # TMDB 富化：仅读缓存（命中才用），并后台异步补全，绝不阻塞详情返回。
+    try:
+        import tmdb
+        _tm = tmdb.enrich(b) if tmdb.enabled() else None
+    except Exception:
+        _tm = None
     guid = b["guid"]
     title = _f(b, "title")
     year = _f(b, "year")
-    overview = _f(b, "overview")
+    overview = (_tm.get("overview") if _tm else "") or _f(b, "overview")
     actor = _f(b, "actor")
-    director = _f(b, "director")
+    if _tm and _tm.get("cast"):
+        actor = " / ".join(c.get("name", "") for c in _tm["cast"][:8]
+                           if c.get("name"))
+    director = (_tm.get("director") if _tm else "") or _f(b, "director")
     typ = fnos_type(b)
     nep = _ep_count(b)
-    ov = overview + (f"\n\n主演：{actor}" if actor else "") + (f"\n导演：{director}" if director else "")
+    # 飞牛详情模型的 genres 契约是整型类型 ID，豆瓣/TMDB 给的是名称字符串；
+    # 直接下发会让 iOS/TV 整页 fromJson 失败（HTTP 200 也显示“无数据”）。
+    # 在线虚拟库没有官方类型 ID，模型字段只保留合法整型；名称放简介中展示。
+    _raw_genres = (_tm.get("genres") if _tm else []) or []
+    _genre_ids = [g for g in _raw_genres
+                  if isinstance(g, int) and not isinstance(g, bool)]
+    _genre_names = [str(g).strip() for g in _raw_genres
+                    if isinstance(g, str) and str(g).strip()]
+    _genre_text = " / ".join(_genre_names[:6])
+    ov = overview + (f"\n\n类型：{_genre_text}" if _genre_text else "") + \
+        (f"\n\n主演：{actor}" if actor else "") + \
+        (f"\n导演：{director}" if director else "")
+    _poster_url = (_tm.get("poster") if _tm and _tm.get("poster")
+                   else _f(b, "poster"))
+    _backdrop_url = (_tm.get("backdrop") if _tm and _tm.get("backdrop")
+                     else _f(b, "poster"))
+    _vote = (str(_tm.get("vote_average")) if _tm and _tm.get("vote_average")
+             else (_f(b, "score", "0") or "0"))
+    # duration 是客户端进度条的总时长（秒）。此前恒为 0，客户端只能回退到
+    # 默认 60 秒，表现为“进度条只有 1 分钟”；有 TMDB 片长时按分钟折算填充。
+    try:
+        _runtime = int((_tm.get("runtime") if _tm else 0) or 0)
+    except (TypeError, ValueError):
+        _runtime = 0
+    if not _runtime:
+        try:
+            _runtime = int(float(_f(b, "runtime") or 0))
+        except (TypeError, ValueError):
+            _runtime = 0
     return {
         "guid": guid,
         "imdb_id": "",
@@ -167,16 +450,17 @@ def detail_item(b: dict) -> dict:
         "parent_title": "",
         "title": title,
         "logos": "",
-        "original_title": "",
-        "backdrops": _poster(_f(b, "poster")),
-        "posters": _poster(_f(b, "poster")),
+        "original_title": (_tm.get("original_title") if _tm else "") or "",
+        "backdrops": _poster(_cover(b, _backdrop_url)),
+        "posters": _poster(_cover(b, _poster_url)),
         "poster_width": 0,
         "poster_height": 0,
-        "vote_average": _f(b, "score", "0") or "0",
-        "genres": [],
+        "vote_average": _vote,
+        "genres": _genre_ids,
         "content_ratings": "",
-        "release_date": year,
-        "runtime": 0,
+        "release_date": (_tm.get("release_date") if _tm and _tm.get("release_date")
+                         else year),
+        "runtime": _runtime,
         "production_countries": [_f(b, "area")] if _f(b, "area") else [],
         "overview": ov,
         "is_favorite": 0,
@@ -184,7 +468,7 @@ def detail_item(b: dict) -> dict:
         "watched_ts": 0,
         "air_date": year,
         "season_number": 0,
-        "number_of_seasons": 1 if typ == "TV" else 0,
+        "number_of_seasons": _season_count(b) if typ == "TV" else 0,
         "number_of_episodes": nep,
         "local_number_of_episodes": 0,
         "local_number_of_seasons": 0,
@@ -197,7 +481,7 @@ def detail_item(b: dict) -> dict:
         "ancestor_name": "🌐在线资源",
         "ancestor_category": typ,
         "play_item_guid": guid,
-        "duration": 0,
+        "duration": _runtime * 60,
         "logic_type": 0,
         "status": "在线",
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
@@ -222,36 +506,105 @@ def _base_item(**kw):
     return d
 
 
+def _series_metadata(b: dict) -> dict:
+    detail = detail_item(b)
+    result = {key: detail[key] for key in (
+        "posters", "backdrops", "overview", "vote_average", "release_date",
+        "air_date", "production_countries", "genres", "number_of_seasons")}
+    result["poster"] = detail["posters"]
+    return result
+
+
+def episode_item(ep: dict, b: dict | None = None) -> dict:
+    if b is None:
+        import store as _st
+        b = _st.store.get_title_by_guid(ep["online_guid"]) or {}
+    eg = ep["ep_guid"]
+    data = _base_item(
+        guid=eg, type="Episode", title=ep.get("ep_title", ""),
+        parent_guid=ep.get("season_guid", ""),
+        parent_title=season_title(ep.get("season", 1)), tv_title=_f(b, "title"),
+        season_number=ep.get("season", 1),
+        episode_number=ep.get("episode_number", ep.get("index", 0) + 1),
+        can_play=1, play_item_guid=eg, play_error="",
+        duration=int(float(ep.get("duration") or 0)),
+        media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
+        audio_guid="", subtitle_guid="")
+    # 仅 T4 真实剧集附加系列 metadata（含 posters/backdrops/简介）；普通 CMS 集卡保持精简
+    if b and b.get("locator", {}).get("kind") == "t4":
+        data.update(_series_metadata(b))
+    # 已知真实片长带给 item：播放器靠它换算续播边界，0 会被判成从头播。
+    try:
+        _epd = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _epd = 0
+    if _epd > 0:
+        data["duration"] = _epd
+    return data
+
+
+def season_item(b: dict, season: dict) -> dict:
+    # 普通扁平 CMS 片的“季”是合成包装：集数由客户端从 episode/list 自行统计，
+    # 这里必须报 0 + can_play=None 以保持原生 CMS 负载形状——若给真实集数或
+    # can_play=1，部分端（飞牛 Web）会把包装季当真实季而隐藏集列表/选集入口。
+    # 仅 T4 这类带真实季元数据的 locator 才在季卡上给实际集数。
+    is_t4 = b.get("locator", {}).get("kind") == "t4"
+    data = _base_item(
+        guid=season["guid"], type="Season", title=season_title(season["season"]),
+        parent_guid=b["guid"], parent_title=_f(b, "title"), tv_title=_f(b, "title"),
+        season_number=season["season"], episode_number=0,
+        number_of_episodes=len(season["episode_guids"]) if is_t4 else 0,
+        can_play=None)
+    data.update(_series_metadata(b))
+    return data
+
+
 def season_list(b: dict) -> list[dict]:
-    """伪造 GET /season/list/:tvGuid -> 一个 Season。"""
+    """Build native seasons, retaining explicit T4 season identities."""
+    import store as _st
     guid = b["guid"]
-    nep = _ep_count(b)
-    sg = season_guid(guid)
-    return [_base_item(
-        guid=sg, type="Season", title="第 1 季", parent_guid=guid,
-        parent_title=_f(b, "title"), season_number=1, episode_number=0,
-        number_of_seasons=1, number_of_episodes=0, poster=_poster(_f(b, "poster")),
-        tv_title=_f(b, "title"), can_play=None, vote_average=_f(b, "score", "0") or "0",
-        release_date=_f(b, "year"), air_date=_f(b, "year"))]
+    return [season_item(b, season) for season in _st.store.seasons(guid)]
 
 
-def episode_list(b: dict) -> list[dict]:
+def season_title(number: int) -> str:
+    return f"第 {number} 季" if number else "特别内容"
+
+
+def episode_list(b: dict, season: int | None = None) -> list[dict]:
     """伪造 GET /episode/list/:seasonGuid -> 每一集。"""
     import store as _st
     guid = b["guid"]
     line = _st.store.best_line(guid)
-    eps = [e for e in b["lines"][line] if e.get("direct")]
+    # 必须与 store._direct_eps 的过滤完全一致（direct 或可按需解析的 resolve 页），
+    # 否则 episode/list 的第 i 张卡与 store 用同一 episode_guid(guid,"",i) 建立的
+    # 集索引错位：点第 k 集播另一集，甚至 404。
+    if b.get("locator", {}).get("kind") == "t4":
+        eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
+        eps = [e for e in eps if season is None or e["season"] == season]
+    else:
+        eps = [e for e in (b.get("lines") or {}).get(line, [])
+               if e.get("direct") or e.get("resolve")]
     out = []
+    is_t4 = b.get("locator", {}).get("kind") == "t4"
+    season_count = _season_count(b)
+    # 普通 CMS 剧集卡保持精简负载（不附 posters/backdrops/系列简介），与原 CMS 形状一致；
+    # 仅 T4 真实剧集附加系列 metadata（季元数据需要）。
+    metadata = _series_metadata(b) if is_t4 else None
     for i, e in enumerate(eps):
-        eg = episode_guid(guid, "", i)  # 集身份不绑定线路
+        eg = e.get("ep_guid") or _st.store.episode_guid_at(guid, i)
+        sn = e.get("season", 1)
         out.append(_base_item(
             guid=eg, type="Episode",
-            title=e.get("title") or f"第{i+1}集",
-            parent_guid=season_guid(guid), parent_title="第 1 季",
-            tv_title=_f(b, "title"), season_number=1, episode_number=i + 1,
-            number_of_seasons=1, can_play=1, poster=_poster(_f(b, "poster")),
+            title=e.get("ep_title") or e.get("title") or f"第{i+1}集",
+            parent_guid=season_guid(guid, sn), parent_title=season_title(sn),
+            tv_title=_f(b, "title"), season_number=sn,
+            episode_number=e.get("episode_number", i + 1),
+            number_of_seasons=season_count, can_play=1,
+            poster=_poster(_cover(b, _f(b, "poster"))),
             media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
             audio_guid="", subtitle_guid=""))
+        if metadata is not None:
+            out[-1].update(metadata)
     return out
 
 
@@ -262,7 +615,7 @@ def play_info(b: dict) -> dict:
         "grand_guid": "",
         "guid": guid,
         "parent_guid": "",
-        "play_config": None,
+        "play_config": _skip_marks.play_config(guid),
         "ts": 0,
         "type": typ,
         "video_guid": video_guid(guid),
@@ -281,19 +634,14 @@ def episode_play_info(ep: dict) -> dict:
         "grand_guid": "",
         "guid": eg,
         "parent_guid": ep.get("season_guid", ""),
-        "play_config": None,
+        "play_config": _skip_marks.play_config(ep.get("season_guid") or eg),
         "ts": 0,
         "type": "Episode",
         "video_guid": ep_video_guid(eg),
         "audio_guid": "",
         "subtitle_guid": "",
         "media_guid": ep_media_guid(eg),
-        "item": {
-            "guid": eg, "type": "Episode", "title": ep.get("ep_title", ""),
-            "can_play": 1, "season_number": ep.get("season", 1),
-            "episode_number": ep.get("index", 0) + 1,
-            "parent_guid": ep.get("season_guid", ""),
-        },
+        "item": episode_item(ep),
         "direct_link_audio_index": -1,
     }
 
@@ -303,6 +651,12 @@ def episode_stream_list(ep: dict) -> dict:
     mg = ep_media_guid(eg)
     vg = ep_video_guid(eg)
     title = ep.get("ep_title", "episode")
+    # 真实片长（relay 探测/缓存命中）下发到 video_stream：客户端进度条总量
+    # 与续播定位都依赖它，缺省 0 会让进度条按默认 60s 显示。
+    try:
+        _dur = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _dur = 0
     # 与单集相同的 file/video 结构，但 guid 绑定到该集
     return {
         "files": [{
@@ -318,7 +672,7 @@ def episode_stream_list(ep: dict) -> dict:
             "height": 1080, "coded_width": 0, "coded_height": 0,
             "display_aspect_ratio": "16:9", "pix_fmt": "yuv420p", "level": "40",
             "color_space": "", "color_transfer": "", "color_primaries": "",
-            "duration": 0, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
+            "duration": _dur, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
             "avg_frame_rate": "25 fps", "bits_per_raw_sample": "8", "bps": 0,
             "progressive": 1, "bit_depth": 8, "wrapper": "HLS", "create_time": 0,
             "update_time": 0, "rotation": 0, "ext1": 0, "is_bluray": False,
@@ -370,9 +724,9 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
         item_guid = ep["ep_guid"]
         typ = "Episode"
         tv_title = title
-        parent_title = "第 1 季"
-        season_number = 1
-        episode_number = ep.get("index", 0) + 1
+        season_number = ep.get("season", 1)
+        parent_title = season_title(season_number)
+        episode_number = ep.get("episode_number", ep.get("index", 0) + 1)
         display = ep.get("ep_title") or f"第{episode_number}集"
     else:
         item_guid = brief["guid"]
@@ -385,15 +739,31 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 已看完（进度≥95%）则从0开始，不占继续观看
     if dur and ts >= dur * 0.95:
         ts = 0
+    cover = _poster(_cover(brief, _f(brief, "poster")))
+    # 飞牛「继续观看/播放历史」按横幅排版，实际取图字段在不同端不一致，
+    # 三个图片字段统一指向 16:9 横图，保证无论客户端读 poster/posters/backdrops
+    # 都拿到横幅；竖幅封面仍保留在详情/海报墙。
+    # 优先 TMDB 真实 16:9 backdrop（官方图床，快且清晰）；无则源海报中心裁切。
+    try:
+        import tmdb
+        _tm = tmdb.enrich(brief) if tmdb.enabled() else None
+    except Exception:
+        _tm = None
+    if _tm and _tm.get("backdrop"):
+        landscape = _poster(_tm["backdrop"])
+    else:
+        landscape = _backdrop(_f(brief, "poster"))
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",
         "tv_title": tv_title,
-        "parent_guid": season_guid(brief["guid"]) if is_ep else "",
+        "parent_guid": season_guid(brief["guid"], season_number) if is_ep else "",
         "parent_title": parent_title,
         "title": display,
         "type": typ,
-        "poster": _poster(_f(brief, "poster")),
+        "poster": landscape,
+        "posters": landscape,
+        "backdrops": landscape,
         "poster_width": 0, "poster_height": 0,
         "runtime": int(dur / 60) if dur else 0,
         "is_favorite": 0, "watched": 0, "watched_ts": 0,
@@ -402,7 +772,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
                          "color_range_type": None},
         "season_number": season_number,
         "episode_number": episode_number,
-        "number_of_seasons": 1 if is_tv(brief) else 0,
+        "number_of_seasons": _season_count(brief) if is_tv(brief) else 0,
         "number_of_episodes": _ep_count(brief),
         "local_number_of_seasons": 0, "local_number_of_episodes": 0,
         "status": "在线",
@@ -419,6 +789,8 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
             ep_video_guid(item_guid) if is_ep else video_guid(item_guid)),
         "subtitle_guid": rec.get("subtitle_guid", "") or "_no_display_",
         "file_name": "",
+        # TV(Flutter) 列表模型要求 path，缺失会让整页“加载失败”（继续观看也是列表）
+        "path": "",
         "_online": True,
         "_updated_at": rec.get("updated_at", 0),
         "_year": year,

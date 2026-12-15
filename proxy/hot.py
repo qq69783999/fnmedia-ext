@@ -10,6 +10,28 @@
 from __future__ import annotations
 
 import asyncio
+
+
+# 审核修复（L24）：后台任务强引用保活。裸 create_task 的任务只被事件循环弱引用，
+# GC 可在途中回收 → 单飞 producer 被取消时 fut 永不完成、请求挂死；长驻 loop
+# 被回收则预热/海报静默停摆。统一走强引用集合 + 完成回调（异常落日志，不再静默）。
+_BG_TASKS: set = set()
+
+
+def _bg_done(t) -> None:
+    _BG_TASKS.discard(t)
+    if not t.cancelled():
+        exc = t.exception()
+        if exc is not None:
+            import logging
+            logging.getLogger("fnmedia").warning("bg task failed: %r", exc)
+
+
+def _bg_task(coro):
+    t = asyncio.get_running_loop().create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_bg_done)
+    return t
 import json
 import re
 import threading
@@ -22,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import providers
+import catalog
 
 STATE = Path(__file__).resolve().parent.parent / "state" / "hot.json"
 REFRESH_TIMEOUT = 180.0
@@ -56,7 +79,8 @@ def direct_count(t: providers.OnlineTitle) -> int:
 async def fetch_source_hot(client: httpx.AsyncClient, source: dict,
                            limit: int, pages: int = 2) -> list[providers.OnlineTitle]:
     """取一个资源站的最近更新详情。苹果 CMS 多数接口固定每页约 20 条。"""
-    if not source.get("enabled", True):
+    if (not source.get("enabled", True) or source.get("kind") == "t4"
+            or source.get("adult")):
         return []
     out: list[providers.OnlineTitle] = []
     seen: set[tuple[str, str]] = set()
@@ -100,6 +124,8 @@ async def fetch_source_hot(client: httpx.AsyncClient, source: dict,
 
 async def collect_hot(sources: list[dict], limit_per_source: int,
                       max_items: int, is_junk, pages_per_source: int = 2) -> dict[str, Any]:
+    # 独立扩展源不参与普通热门聚合；条目的 type_name 再做一层兜底。
+    sources = [s for s in sources if not s.get("adult")]
     sem = asyncio.Semaphore(5)
     seen_url: set[str] = set()
 
@@ -120,6 +146,8 @@ async def collect_hot(sources: list[dict], limit_per_source: int,
         provider_count += 1
         for t in result:
             title = (t.title or "").strip()
+            if catalog._is_adult_category(t.type_name):
+                continue
             if not title or is_junk(title, t.remarks):
                 continue
             key = (norm_title(title), (t.year or "").strip())
@@ -327,7 +355,7 @@ class HotCache:
             except Exception:
                 pass
 
-        loop.create_task(_run())
+        _bg_task(_run())
         return True
 
     def _persist(self, data: dict[str, Any]):
@@ -354,7 +382,8 @@ class HotCache:
                     result = self.get()
                 self._task.set_result(result)
                 return result
-            sources = config.enabled_sources()
+            sources = [s for s in config.enabled_sources()
+                       if s.get("kind") != "t4"]
             old = self.get()
             data = await asyncio.wait_for(
                 collect_hot(

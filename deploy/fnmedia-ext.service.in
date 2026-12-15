@@ -7,6 +7,8 @@ After=trim-media.service
 Type=simple
 User=root
 WorkingDirectory=@ROOT@/proxy
+# 开机时数据卷/venv 可能尚未挂载：最多等 120s，避免 203/EXEC。
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -x @ROOT@/.venv/bin/python ] && exit 0; sleep 2; done; exit 1'
 ExecStart=@ROOT@/.venv/bin/python supervise.py
 KillMode=mixed
 TimeoutStopSec=25
@@ -14,6 +16,10 @@ Restart=no
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
 Environment=FNMEDIA_UPSTREAM_SOCK=/var/run/trim_media_upstream.sock
+# glibc 默认按核数开 malloc arena（20 核最多 160 个），多线程 Python 释放的堆回不到系统，
+# RSS 只涨不落（实测同一负载 690MB→260MB）。这两个变量只影响分配器，不改变业务行为。
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=65536
 
 [Install]
 WantedBy=multi-user.target

@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # fnmedia-ext FPK 打包：组装骨架 + 项目主体 → fnpack build → dist/*.fpk
 # 用法：packaging/fpk/build.sh [--public] [--stage-only DIR] [--fnpack /path] [--out dist]
-#   --public  公开包：只含通用公开能力（在全功能源码树上会先执行构建期裁剪）
+#   默认构建统一无安卓正式包；--public 仅用于公开源码审计，不是独立产品版本。
 set -euo pipefail
 
 FPK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${FPK_DIR}/../.." && pwd)"
 VERSION="$(head -n1 "${REPO_ROOT}/VERSION" | tr -d '[:space:]')"
 [ -n "${VERSION}" ] || { echo "ERROR: 无法读取 VERSION" >&2; exit 1; }
+
+# 私有源码副本/临时文件：排除项来自单一事实源，别在脚本里另抄一份。
+JUNK_ARGS=()
+while IFS= read -r _pat || [ -n "$_pat" ]; do
+  case "$_pat" in ''|'#'*) continue ;; esac
+  JUNK_ARGS+=(--exclude="$_pat")
+done < "${REPO_ROOT}/tools/junk-patterns.txt"
+[ "${#JUNK_ARGS[@]}" -gt 0 ] || { echo "ERROR: tools/junk-patterns.txt 为空或缺失" >&2; exit 1; }
 
 FNPACK_BIN="${FNPACK:-}"; STAGE=""; STAGE_ONLY=0; OUT_DIR="${REPO_ROOT}/dist"; PUBLIC=0
 while [ $# -gt 0 ]; do
@@ -29,17 +37,69 @@ rsync -a --delete \
   --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \
   --exclude='.git/' --exclude='dist/' --exclude='logs/' \
   --exclude='state/' --exclude='packaging/fpk/.build/' \
-  --exclude='.release/' --exclude='*.fpk' --exclude='*.apk' --exclude='.DS_Store' \
+  --exclude='.release/' --exclude='.agents/' --exclude='*.fpk' \
+  --exclude='.DS_Store' --exclude='.work/' --exclude='.botharness/' \
+  --exclude='.gate-logs/' --exclude='.pytest_cache/' --exclude='.plan-mode/' \
+  --exclude='/memory/' \
+  --exclude='/spider-runner/' \
+  "${JUNK_ARGS[@]}" \
+  --exclude='/spider-runner/android/' \
+  --exclude='/spider-runner/no_android/' \
+  --exclude='/proxy/no_android_router.py' \
+  --exclude='/proxy/assets/guard/' \
+  --exclude='/proxy/assets/spiders/' \
+  --exclude='/proxy/assets/guard-engine/' \
+  --exclude='/proxy/assets/guard/guard.jar' \
+  --exclude='/proxy/assets/guard/sites.json' \
+  --exclude='/proxy/assets/guard/imported.json' \
+  --exclude='/proxy/assets/spiders/jars/' \
+  --exclude='/proxy/assets/spiders/jars.json' \
+  --exclude='/proxy/assets/spiders/spider_sites.json' \
+  --exclude='/proxy/assets/spiders/vendor/' \
+  --exclude='/jar/' \
+  --exclude='/FORUM_POST.md' \
+  --exclude='/FORUM_POST_CHANGELOG.md' \
+  --exclude='/FORUM_RELEASE_*.md' \
+  --exclude='/RELEASING.md' \
+  --exclude='*.apk' \
   "${REPO_ROOT}/" "${STAGE}/app/repo/"
 
-# 公开构建：从暂存副本移除可选特性（非标准源适配 / 扩展分类）。
-# 全功能源码树里有构建剥离器时执行剥离；若工作树本身已是公开树
+# 引擎属自研闭源运行时，仅允许从远程清单安装；分发包内出现即中止。
+if [ -e "${STAGE}/app/repo/proxy/assets/guard-engine" ]; then
+  echo "[fpk] 禁止把 Guard 引擎打入分发包（仅允许远程拉取）" >&2
+  exit 1
+fi
+
+# Guard 仅保留 Linux x86_64/aarch64 与引擎使用的 ARM64/sdk23 来宾库；分析 CLI 不进包。
+# 仅裁剪暂存副本，厂商原始 lib 与工作树不变。
+if [ -f "${REPO_ROOT}/tools/prune_guard_assets.py" ] && [ -d "${STAGE}/app/repo/proxy/assets/guard-engine/lib" ]; then
+  "${PYTHON:-python3}" "${REPO_ROOT}/tools/prune_guard_assets.py" \
+    "${STAGE}/app/repo/proxy/assets/guard-engine/lib" > "${STAGE}.guard-prune.json"
+  "${PYTHON:-python3}" -c 'import json,sys; j=json.load(open(sys.argv[1])); print("[fpk] Guard 原生冗余裁剪:", j["saved_bytes"], "bytes")' \
+    "${STAGE}.guard-prune.json"
+fi
+
+# 不再创建 Android/redroid、Guard/SPIDER 或 no_android 资产目录，也不播种
+# 任何 bridge APK/JAR；这些运行时及其管理入口已从分发包移除。
+# 维护者个人本地配置（含网盘账号）不进任何分发包。
+LOCAL_CFG="local.json"
+rm -f "${STAGE}/app/repo/proxy/"*"${LOCAL_CFG}"
+
+# 清洗【分发包内】CHANGELOG：去除维护者私源名、内置 jar 路径、限制级能力描述。
+# 仅改暂存副本，源码 CHANGELOG.md 保留完整开发记录。
+if [ -f "${STAGE}/app/repo/tools/sanitize_changelog.py" ]; then
+  "${PYTHON:-python3}" "${STAGE}/app/repo/tools/sanitize_changelog.py" \
+    "${STAGE}/app/repo/CHANGELOG.md"
+fi
+
+# 公开源码审计：从暂存副本移除可选特性（非标准源适配 / 扩展分类）。
+# 仅 --public 显式调用；正式统一包从不执行此步骤。若工作树已是公开树
 # （剥离器已不存在），则内容本就干净，直接跳过。
 if [ "${PUBLIC}" -eq 1 ] && [ -f "${STAGE}/app/repo/tools/public_strip.py" ]; then
   PY3="${PYTHON:-python3}"
   "${PY3}" "${STAGE}/app/repo/tools/public_strip.py" "${STAGE}/app/repo"
-  # 构建工具不进包；剥空的 assets 目录也清掉
-  rm -rf "${STAGE}/app/repo/tools"
+  # 构建工具与维护者临时目录不进包；剥空的 assets 目录也清掉
+  rm -rf "${STAGE}/app/repo/tools" "${STAGE}/app/repo/.work"
   rmdir "${STAGE}/app/repo/proxy/assets" 2>/dev/null || true
 fi
 
@@ -67,7 +127,10 @@ if [ -z "${FNPACK_BIN}" ]; then
     chmod +x "${FNPACK_BIN}"
   fi
 fi
-WORK="$(mktemp -d)"; trap 'rm -rf "${WORK}"' EXIT
+WORK_TMP="${FNM_TMPDIR:-${REPO_ROOT}/.work/tmp}"
+mkdir -p "${WORK_TMP}"
+export TMPDIR="${WORK_TMP}"
+WORK="$(mktemp -d -p "${WORK_TMP}" fnpack.XXXXXX)"; trap 'rm -rf "${WORK}"' EXIT
 ( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" )
 BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev/null || true)"
 [ -n "${BUILT}" ] || { echo "ERROR: fnpack 未产出 .fpk" >&2; exit 1; }
